@@ -1,279 +1,227 @@
 import SwiftUI
 import Combine
 
-// MARK: - Config Models
+// MARK: - Enums
 
-struct ServiceConfig: Codable, Identifiable {
-    var id: String { "\(displayName)-\(port)" }
-    var displayName: String
-    var modelDir: String
-    var port: Int
-    var extraArgs: String = ""
-    var launchAtStartup: Bool = false
-
-    var label: String { "com.omxl-manager.\(displayName.lowercased().replacingOccurrences(of: " ", with: "-"))" }
+enum LogLevel: String, CaseIterable, Codable {
+    case trace, debug, info, warning, error
 }
 
-// MARK: - Platform Paths
+enum MemoryGuard: String, CaseIterable, Codable {
+    case safe, balanced, aggressive, custom
+}
 
-enum Platform {
-    static let homeDir: String = {
-        #if os(macOS)
-        FileManager.default.homeDirectoryForCurrentUser.path
-        #elseif os(Linux)
-        FileManager.default.homeDirectoryForCurrentUser.path
-        #elseif os(Windows)
-        ProcessInfo.processInfo.environment["USERPROFILE"] ?? "C:\\Users\\default"
-        #else
-        FileManager.default.homeDirectoryForCurrentUser.path
-        #endif
-    }()
+enum SSEKeepalive: String, CaseIterable, Codable {
+    case chunk, comment, off
+}
 
-    static let configDir: String = {
-        #if os(macOS)
-        "\(homeDir)/Library/Application Support/omxl-manager"
-        #elseif os(Linux)
-        "\(homeDir)/.config/omxl-manager"
-        #elseif os(Windows)
-        "\(homeDir)/AppData/Roaming/omxl-manager"
-        #else
-        "\(homeDir)/.omxl-manager"
-        #endif
-    }()
+// MARK: - Launch Parameters
 
-    static let logDir: String = {
-        #if os(macOS)
-        "\(homeDir)/Library/Logs/omxl-manager"
-        #elseif os(Linux)
-        "\(homeDir)/.local/share/omxl-manager/logs"
-        #elseif os(Windows)
-        "\(homeDir)/AppData/Local/omxl-manager/logs"
-        #else
-        "\(homeDir)/.omxl-manager/logs"
-        #endif
-    }()
+struct LaunchParams: Codable {
+    var modelDir: String = ""
+    var host: String = "127.0.0.1"
+    var port: Int = 21000
+    var logLevel: LogLevel = .info
+    var apiKey: String = ""
+
+    var memoryGuard: MemoryGuard = .balanced
+    var memoryGuardGb: Double? = nil
+    var maxConcurrentRequests: Int? = 1
+    var pagedSsdCacheDir: String = ""
+    var pagedSsdCacheMaxSize: String = ""
+    var hotCacheMaxSize: String = ""
+    var noCache: Bool = false
+    var initialCacheBlocks: Int? = nil
+    var sseKeepaliveMode: SSEKeepalive = .chunk
+    var hfEndpoint: String = ""
+    var msEndpoint: String = ""
+
+    func buildArgs() -> [String] {
+        var args: [String] = ["serve"]
+        if !modelDir.isEmpty { args += ["--model-dir", modelDir] }
+        if !host.isEmpty && host != "127.0.0.1" { args += ["--host", host] }
+        args += ["--port", "\(port)"]
+        args += ["--log-level", logLevel.rawValue]
+        if !apiKey.isEmpty { args += ["--api-key", apiKey] }
+        args += ["--memory-guard", memoryGuard.rawValue]
+        if let gb = memoryGuardGb { args += ["--memory-guard-gb", String(format: "%.0f", gb)] }
+        if let cr = maxConcurrentRequests { args += ["--max-concurrent-requests", "\(cr)"] }
+        if !pagedSsdCacheDir.isEmpty {
+            args += ["--paged-ssd-cache-dir", pagedSsdCacheDir]
+            if !pagedSsdCacheMaxSize.isEmpty { args += ["--paged-ssd-cache-max-size", pagedSsdCacheMaxSize] }
+        }
+        if !hotCacheMaxSize.isEmpty { args += ["--hot-cache-max-size", hotCacheMaxSize] }
+        if noCache { args += ["--no-cache"] }
+        if let cb = initialCacheBlocks { args += ["--initial-cache-blocks", "\(cb)"] }
+        if sseKeepaliveMode != .chunk { args += ["--sse-keepalive-mode", sseKeepaliveMode.rawValue] }
+        if !hfEndpoint.isEmpty { args += ["--hf-endpoint", hfEndpoint] }
+        if !msEndpoint.isEmpty { args += ["--ms-endpoint", msEndpoint] }
+        return args
+    }
+
+    func buildCommandString() -> String {
+        "omlx " + buildArgs().map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ")
+    }
 }
 
 // MARK: - Service Manager
 
+enum ServiceStatus { case idle, starting, running, stopping, error }
+
 class ServiceManager: ObservableObject {
-    @Published var services: [ServiceConfig] = []
-    @Published var runningServices: Set<String> = []
-    @Published var discoveredModels: [String] = []
+    @Published var params = LaunchParams()
+    @Published var status: ServiceStatus = .idle
+    @Published var statusMessage = "未运行"
+    @Published var logs: [String] = []
+    @Published var profiles: [String: LaunchParams] = [:]
+    @Published var activeProfile = ""
+    @Published var availableProfiles: [String] = []
+    @Published var discoveredDirs: [String] = []
 
+    private var process: Process?
     private var timer: AnyCancellable?
-    private var processMap: [String: Process] = [:]
-    private let configFile = "\(Platform.configDir)/services.json"
+    private var logPipe: Pipe?
 
-    let defaultModelDirs: [String] = {
-        let home = Platform.homeDir
-        return [
-            "\(home)/Downloads/model",
-            "\(home)/.omlx/models"
-        ]
-    }()
+    private var configURL: URL {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/omxl-manager")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("profiles.json")
+    }
 
     init() {
-        loadServices()
+        loadProfiles()
+        loadConfig()
         discoverModels()
         startPolling()
     }
 
-    // MARK: - Persistence
+    // MARK: - Profiles
 
-    func saveServices() {
-        try? FileManager.default.createDirectory(atPath: Platform.configDir, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(services) {
-            try? data.write(to: URL(fileURLWithPath: configFile))
-        }
+    func loadProfiles() {
+        guard let data = try? Data(contentsOf: configURL),
+              let dict = try? JSONDecoder().decode([String: LaunchParams].self, from: data)
+        else { return }
+        profiles = dict
+        availableProfiles = Array(dict.keys).sorted()
     }
 
-    func loadServices() {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: configFile)),
-              let loaded = try? JSONDecoder().decode([ServiceConfig].self, from: data)
-        else { return }
-        services = loaded
+    func saveProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            try? data.write(to: configURL)
+        }
+        availableProfiles = Array(profiles.keys).sorted()
+    }
+
+    func saveProfile(name: String) {
+        profiles[name] = params
+        activeProfile = name
+        saveProfiles()
+    }
+
+    func deleteProfile(name: String) {
+        profiles.removeValue(forKey: name)
+        if activeProfile == name { activeProfile = "" }
+        saveProfiles()
+    }
+
+    func loadProfile(name: String) {
+        guard let p = profiles[name] else { return }
+        params = p
+        activeProfile = name
+    }
+
+    func loadConfig() {
+        if !activeProfile.isEmpty, let p = profiles[activeProfile] { params = p }
+    }
+
+    func saveConfig() {
+        if !activeProfile.isEmpty { profiles[activeProfile] = params; saveProfiles() }
+    }
+
+    func refreshProfiles() {
+        availableProfiles = Array(profiles.keys).sorted()
     }
 
     // MARK: - Model Discovery
 
     func discoverModels() {
-        var models: Set<String> = []
-        let fm = FileManager.default
-        for dir in defaultModelDirs {
-            guard let contents = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-            for item in contents {
-                let sub = "\(dir)/\(item)"
+        var dirs: [String] = []
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        for base in ["\(home)/Downloads/model", "\(home)/.omlx/models", "\(home)/.cache/huggingface/hub"] {
+            guard let items = try? FileManager.default.contentsOfDirectory(atPath: base) else { continue }
+            for item in items {
+                let p = "\(base)/\(item)"
                 var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: sub, isDirectory: &isDir), isDir.boolValue else { continue }
-                if fm.fileExists(atPath: "\(sub)/config.json") {
-                    models.insert(item)
+                guard FileManager.default.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue else { continue }
+                if FileManager.default.fileExists(atPath: "\(p)/config.json") {
+                    dirs.append(p)
                 }
             }
         }
-        discoveredModels = Array(models).sorted()
+        discoveredDirs = dirs.sorted()
     }
 
-    // MARK: - Start / Stop
+    // MARK: - Service
 
-    func startService(_ svc: ServiceConfig) {
-        let label = svc.label
+    func startService() {
+        guard status != .running, status != .starting else { return }
+        status = .starting; statusMessage = "启动中..."
+        logs = []
 
-        // 1. Port check
-        if _portInUse(svc.port) {
-            print("[OmxlMgr] Port \(svc.port) already in use")
-            return
-        }
-
-        // 2. Launch omlx
         let task = Process()
         task.launchPath = _findOmlxPath()
-        task.arguments = [
-            "serve",
-            "--model-dir", svc.modelDir,
-            "--port", "\(svc.port)",
-            "--log-level", "info"
-        ] + svc.extraArgs.split(separator: " ").map(String.init)
+        task.arguments = params.buildArgs()
 
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        task.standardOutput = stdoutPipe
-        task.standardError = stderrPipe
-
-        let logPath = "\(Platform.logDir)/\(label.replacingOccurrences(of: ".", with: "-"))"
-        try? FileManager.default.createDirectory(atPath: logPath, withIntermediateDirectories: true)
-        stdoutPipe.fileHandleForReading.readabilityHandler = { h in
+        logPipe = Pipe()
+        task.standardOutput = logPipe
+        task.standardError = logPipe
+        logPipe?.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
             if !d.isEmpty, let s = String(data: d, encoding: .utf8) {
-                try? s.appendToFile("\(logPath)/stdout.log")
-            }
-        }
-        stderrPipe.fileHandleForReading.readabilityHandler = { h in
-            let d = h.availableData
-            if !d.isEmpty, let s = String(data: d, encoding: .utf8) {
-                try? s.appendToFile("\(logPath)/stderr.log")
+                DispatchQueue.main.async { self?.logs.append(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
             }
         }
 
         do {
             try task.run()
-            processMap[label] = task
-            runningServices.insert(label)
-            print("[OmxlMgr] Started \(label) on port \(svc.port)")
+            process = task
+            status = .running; statusMessage = "运行中"
         } catch {
-            print("[OmxlMgr] Failed to start \(label): \(error)")
+            status = .error; statusMessage = "启动失败: \(error.localizedDescription)"
         }
     }
 
-    func stopService(_ svc: ServiceConfig) {
-        let label = svc.label
-        if let proc = processMap[label] {
-            proc.terminate()
-            processMap.removeValue(forKey: label)
-        }
-        _killPort(svc.port)
-        runningServices.remove(label)
+    func stopService() {
+        status = .stopping; statusMessage = "停止中..."
+        process?.terminate()
+        process = nil
+        status = .idle; statusMessage = "已停止"
     }
 
-    // MARK: - Status Polling
-
-    func startPolling() {
-        timer = Timer.publish(every: 1, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
-                self?.refreshAllStatuses()
-            }
-    }
-
-    func refreshAllStatuses() {
-        for svc in services {
-            let alive = _portInUse(svc.port)
-            if alive { runningServices.insert(svc.label) }
-            else { runningServices.remove(svc.label) }
-        }
-    }
-
-    // MARK: - View Logs
-
-    func viewLogs(for svc: ServiceConfig) {
-        let logDir = "\(Platform.logDir)/\(svc.label.replacingOccurrences(of: ".", with: "-"))"
-        let cmd = "clear; echo '=== stderr ==='; tail -100 '\(logDir)/stderr.log'; echo ''; echo '--- 实时监控中 Ctrl+C 退出 ---'; tail -f '\(logDir)/stderr.log'"
-        #if os(macOS)
+    func isPortOpen(_ port: Int) -> Bool {
         let task = Process()
-        task.launchPath = "/usr/bin/osascript"
-        task.arguments = ["-e", "tell app \"Terminal\" to do script \"\(cmd)\""]
-        try? task.run()
-        #else
-        print("[OmxlMgr] Open log at: \(logDir)")
-        #endif
-    }
-
-    // MARK: - Helpers
-
-    private func _findOmlxPath() -> String {
-        let candidates = [
-            "/opt/homebrew/bin/omlx",
-            "/usr/local/bin/omlx",
-            "\(Platform.homeDir)/.local/bin/omlx"
-        ]
-        for c in candidates where FileManager.default.fileExists(atPath: c) {
-            return c
-        }
-        return "omlx"
-    }
-
-    private func _portInUse(_ port: Int) -> Bool {
-        let task = Process()
-        #if os(Windows)
-        task.launchPath = "cmd"
-        task.arguments = ["/c", "netstat -ano | findstr :\(port)"]
-        #else
         task.launchPath = "/usr/sbin/lsof"
         task.arguments = ["-i", ":\(port)", "-sTCP:LISTEN", "-t"]
-        #endif
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
-        try? task.run()
-        task.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return !data.isEmpty
+        let pipe = Pipe(); task.standardOutput = pipe; task.standardError = Pipe()
+        try? task.run(); task.waitUntilExit()
+        return !pipe.fileHandleForReading.readDataToEndOfFile().isEmpty
     }
 
-    private func _killPort(_ port: Int) {
-        let task = Process()
-        #if os(Windows)
-        task.launchPath = "cmd"
-        task.arguments = ["/c", "for /f \"tokens=5\" %a in ('netstat -ano ^| findstr :\(port)') do taskkill /PID %a /F"]
-        #else
-        task.launchPath = "/usr/bin/env"
-        task.arguments = ["lsof", "-i", ":\(port)", "-sTCP:LISTEN", "-t"]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        try? task.run()
-        task.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        if let pidStr = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let pid = Int32(pidStr), pid > 0 {
-            kill(pid, SIGTERM)
-        }
-        #endif
-    }
-}
-
-// MARK: - String Extension
-
-extension String {
-    func appendToFile(_ path: String) throws {
-        if let data = self.data(using: .utf8) {
-            if FileManager.default.fileExists(atPath: path) {
-                let fh = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
-                fh.seekToEndOfFile()
-                fh.write(data)
-                fh.closeFile()
-            } else {
-                try data.write(to: URL(fileURLWithPath: path))
+    private func startPolling() {
+        timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                let open = self.isPortOpen(self.params.port)
+                if self.status == .running && !open { self.status = .error; self.statusMessage = "端口断开" }
+                if self.status == .idle && open { self.status = .running; self.statusMessage = "运行中" }
             }
+    }
+
+    private func _findOmlxPath() -> String {
+        for c in ["/opt/homebrew/bin/omlx", "/usr/local/bin/omlx"] {
+            if FileManager.default.fileExists(atPath: c) { return c }
         }
+        return "omlx"
     }
 }
