@@ -8,7 +8,7 @@ enum LogLevel: String, CaseIterable, Codable {
 }
 
 enum MemoryGuard: String, CaseIterable, Codable {
-    case safe, balanced, aggressive, custom
+    case safe, balanced, aggressive
 }
 
 enum SSEKeepalive: String, CaseIterable, Codable {
@@ -43,14 +43,14 @@ struct LaunchParams: Codable {
         args += ["--port", "\(port)"]
         args += ["--log-level", logLevel.rawValue]
         if !apiKey.isEmpty { args += ["--api-key", apiKey] }
-        args += ["--memory-guard", memoryGuard.rawValue]
+        args += ["--memory-guard", memoryGuardGb != nil ? "aggressive" : memoryGuard.rawValue]
         if let gb = memoryGuardGb { args += ["--memory-guard-gb", String(format: "%.0f", gb)] }
         if let cr = maxConcurrentRequests { args += ["--max-concurrent-requests", "\(cr)"] }
         if !pagedSsdCacheDir.isEmpty {
             args += ["--paged-ssd-cache-dir", pagedSsdCacheDir]
-            if !pagedSsdCacheMaxSize.isEmpty { args += ["--paged-ssd-cache-max-size", pagedSsdCacheMaxSize] }
+            if !pagedSsdCacheMaxSize.isEmpty { args += ["--paged-ssd-cache-max-size", pagedSsdCacheMaxSize.hasSuffix("GB") ? pagedSsdCacheMaxSize : pagedSsdCacheMaxSize + "GB"] }
         }
-        if !hotCacheMaxSize.isEmpty { args += ["--hot-cache-max-size", hotCacheMaxSize] }
+        if !hotCacheMaxSize.isEmpty { args += ["--hot-cache-max-size", hotCacheMaxSize.hasSuffix("GB") ? hotCacheMaxSize : hotCacheMaxSize + "GB"] }
         if noCache { args += ["--no-cache"] }
         if let cb = initialCacheBlocks { args += ["--initial-cache-blocks", "\(cb)"] }
         if sseKeepaliveMode != .chunk { args += ["--sse-keepalive-mode", sseKeepaliveMode.rawValue] }
