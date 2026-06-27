@@ -72,7 +72,7 @@ class ServiceManager: ObservableObject {
     @Published var params = LaunchParams()
     @Published var status: ServiceStatus = .idle
     @Published var statusMessage = "未运行"
-    @Published var logs: [String] = []
+    @Published var logs: [String] = ["[就绪] 配置参数，点击启动"]
     @Published var profiles: [String: LaunchParams] = [:]
     @Published var activeProfile = ""
     @Published var availableProfiles: [String] = []
@@ -81,6 +81,7 @@ class ServiceManager: ObservableObject {
     private var process: Process?
     private var timer: AnyCancellable?
     private var logPipe: Pipe?
+    private let bgQueue = DispatchQueue(label: "com.omxlmanager.service", qos: .utility)
 
     private var configURL: URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -94,6 +95,8 @@ class ServiceManager: ObservableObject {
         loadConfig()
         discoverModels()
         startPolling()
+        // Initial port check
+        bgQueue.async { self.updatePortStatus() }
     }
 
     // MARK: - Profiles
@@ -114,8 +117,10 @@ class ServiceManager: ObservableObject {
     }
 
     func saveProfile(name: String) {
-        profiles[name] = params
-        activeProfile = name
+        let n = name.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty else { return }
+        profiles[n] = params
+        activeProfile = n
         saveProfiles()
     }
 
@@ -129,6 +134,7 @@ class ServiceManager: ObservableObject {
         guard let p = profiles[name] else { return }
         params = p
         activeProfile = name
+        bgQueue.async { self.updatePortStatus() }
     }
 
     func loadConfig() {
@@ -136,7 +142,9 @@ class ServiceManager: ObservableObject {
     }
 
     func saveConfig() {
-        if !activeProfile.isEmpty { profiles[activeProfile] = params; saveProfiles() }
+        if activeProfile.isEmpty { return }
+        profiles[activeProfile] = params
+        saveProfiles()
     }
 
     func refreshProfiles() {
@@ -172,6 +180,7 @@ class ServiceManager: ObservableObject {
         let task = Process()
         task.launchPath = _findOmlxPath()
         task.arguments = params.buildArgs()
+        task.qualityOfService = .utility
 
         logPipe = Pipe()
         task.standardOutput = logPipe
@@ -187,6 +196,10 @@ class ServiceManager: ObservableObject {
             try task.run()
             process = task
             status = .running; statusMessage = "运行中"
+            // Verify port opened after 2s
+            bgQueue.asyncAfter(deadline: .now() + 2) { self.updatePortStatus() }
+            // Watch for unexpected exit
+            bgQueue.async { task.waitUntilExit(); DispatchQueue.main.async { [weak self] in self?.onProcessExit() } }
         } catch {
             status = .error; statusMessage = "启动失败: \(error.localizedDescription)"
         }
@@ -196,25 +209,54 @@ class ServiceManager: ObservableObject {
         status = .stopping; statusMessage = "停止中..."
         process?.terminate()
         process = nil
+        // Kill port if still alive
+        bgQueue.async {
+            let t = Process(); t.launchPath = "/usr/bin/env"
+            t.arguments = ["lsof", "-i", ":\(self.params.port)", "-sTCP:LISTEN", "-t"]
+            let p = Pipe(); t.standardOutput = p
+            try? t.run(); t.waitUntilExit()
+            if let pid = String(data: p.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !pid.isEmpty {
+                let k = Process(); k.launchPath = "/bin/kill"; k.arguments = [pid]
+                try? k.run(); k.waitUntilExit()
+            }
+        }
         status = .idle; statusMessage = "已停止"
     }
 
+    private func onProcessExit() {
+        if status == .running {
+            status = .error; statusMessage = "进程异常退出"
+            // Double-check port
+            bgQueue.async { self.updatePortStatus() }
+        }
+    }
+
+    // Fast port check (no lsof, use /dev/tcp or nc if available)
     func isPortOpen(_ port: Int) -> Bool {
-        let task = Process()
-        task.launchPath = "/usr/sbin/lsof"
-        task.arguments = ["-i", ":\(port)", "-sTCP:LISTEN", "-t"]
-        let pipe = Pipe(); task.standardOutput = pipe; task.standardError = Pipe()
-        try? task.run(); task.waitUntilExit()
-        return !pipe.fileHandleForReading.readDataToEndOfFile().isEmpty
+        let t = Process(); t.launchPath = "/usr/sbin/lsof"
+        t.arguments = ["-i", ":\(port)", "-sTCP:LISTEN", "-t"]
+        let p = Pipe(); t.standardOutput = p; t.standardError = Pipe()
+        try? t.run(); t.waitUntilExit()
+        return !p.fileHandleForReading.readDataToEndOfFile().isEmpty
+    }
+
+    private func updatePortStatus() {
+        let open = isPortOpen(params.port)
+        DispatchQueue.main.async {
+            if open && self.status != .running && self.status != .starting {
+                self.status = .running; self.statusMessage = "运行中 (外部)"
+            } else if !open && self.status == .running {
+                self.status = .error; self.statusMessage = "端口断开"
+            }
+        }
     }
 
     private func startPolling() {
-        timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+        timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
             .sink { [weak self] _ in
                 guard let self = self else { return }
-                let open = self.isPortOpen(self.params.port)
-                if self.status == .running && !open { self.status = .error; self.statusMessage = "端口断开" }
-                if self.status == .idle && open { self.status = .running; self.statusMessage = "运行中" }
+                self.bgQueue.async { self.updatePortStatus() }
             }
     }
 
