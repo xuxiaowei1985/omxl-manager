@@ -111,10 +111,8 @@ struct ContentView: View {
     var cacheSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             hPicker("内存保护", selection: $mgr.params.memoryGuard)
-            if mgr.params.memoryGuard == .custom {
-                HStack(spacing: 6) { Text("内存上限 GB").frame(width: 100, alignment: .trailing).font(.system(.caption))
-                    TextField("", value: $mgr.params.memoryGuardGb, format: .number).textFieldStyle(.roundedBorder).frame(width: 80) }
-            }
+            HStack(spacing: 6) { Text("内存上限 GB").frame(width: 100, alignment: .trailing).font(.system(.caption))
+                TextField("", value: $mgr.params.memoryGuardGb, format: .number).textFieldStyle(.roundedBorder).frame(width: 80) }
             hOptField("最大并发请求", value: $mgr.params.maxConcurrentRequests)
             hStrField("SSD 缓存目录", text: $mgr.params.pagedSsdCacheDir, placeholder: "留空=禁用")
             if !mgr.params.pagedSsdCacheDir.isEmpty {
