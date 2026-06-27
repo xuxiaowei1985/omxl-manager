@@ -22,6 +22,7 @@ struct ContentView: View {
                     logSection
                 }.padding(16)
             }
+            if showSaveOverlay { saveOverlay }
         }
         .frame(minWidth: 640, minHeight: 600)
         .background(Color(NSColor.windowBackgroundColor))
@@ -171,6 +172,25 @@ struct ContentView: View {
                     }.buttonStyle(.bordered).controlSize(.small) }
             }
         } label: { Label("日志", systemImage: "doc.text").font(.system(.headline, design: .rounded)) }
+    }
+
+    // MARK: - Save Overlay
+
+    var saveOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.3).ignoresSafeArea().onTapGesture { showSaveOverlay = false }
+            VStack(spacing: 16) {
+                Text("保存配置文件").font(.headline)
+                TextField("配置名称", text: $newProfileName).textFieldStyle(.roundedBorder).frame(width: 220)
+                HStack(spacing: 12) {
+                    Button("取消") { showSaveOverlay = false }.keyboardShortcut(.escape)
+                    Button("保存") { mgr.saveProfile(name: newProfileName); showSaveOverlay = false }
+                        .buttonStyle(.borderedProminent).tint(.green)
+                        .keyboardShortcut(.return)
+                        .disabled(newProfileName.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }.padding(24).background(Color(NSColor.windowBackgroundColor)).cornerRadius(12).shadow(radius: 10)
+        }
     }
 
     // MARK: - Helpers
